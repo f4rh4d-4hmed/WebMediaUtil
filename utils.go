@@ -65,9 +65,12 @@ func probeHeaders(ctx context.Context, client *http.Client, rawURL string) (int,
 		return client.Do(req)
 	}
 
-	if resp, err := do(http.MethodHead); err == nil && resp.StatusCode != http.StatusMethodNotAllowed && resp.StatusCode != http.StatusNotImplemented {
+	if resp, err := do(http.MethodHead); err == nil {
+		// Always close the body; the old code leaked it on 405/501 before the GET fallback.
 		_ = resp.Body.Close()
-		return resp.StatusCode, http.MethodHead, flattenHeaders(resp.Header), nil
+		if resp.StatusCode != http.StatusMethodNotAllowed && resp.StatusCode != http.StatusNotImplemented {
+			return resp.StatusCode, http.MethodHead, flattenHeaders(resp.Header), nil
+		}
 	}
 
 	resp, err := do(http.MethodGet)
@@ -202,22 +205,7 @@ func startParentWatchdog(shutdown func(string)) {
 }
 
 func validateRequest(req TaskRequest) error {
-	if req.URL == "" {
-		return errors.New("url is required")
-	}
-	parsed, err := url.ParseRequestURI(req.URL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return errors.New("url must be a valid http/https URL")
-	}
-	if req.WaitMs < 0 || req.WaitMs > 15_000 {
-		return errors.New("wait_ms must be between 0 and 15000")
-	}
-	for i, a := range req.Actions {
-		if err := validateBrowserAction(a); err != nil {
-			return fmt.Errorf("actions[%d]: %w", i, err)
-		}
-	}
-	return nil
+	return validateJobInputs(req.URL, req.WaitMs, req.Headers, req.LocalStorage, req.Actions)
 }
 
 func validateBrowserAction(a BrowserAction) error {
@@ -234,6 +222,9 @@ func validateBrowserAction(a BrowserAction) error {
 		if strings.TrimSpace(a.Script) == "" {
 			return errors.New("evaluate requires script")
 		}
+		if len(a.Script) > maxScriptLen {
+			return fmt.Errorf("script too long (max %d bytes)", maxScriptLen)
+		}
 	case "scroll":
 		if a.DeltaX == 0 && a.DeltaY == 0 {
 			return errors.New("scroll requires delta_x or delta_y")
@@ -246,8 +237,17 @@ func validateBrowserAction(a BrowserAction) error {
 		if a.Selector == "" {
 			return errors.New("wait_ready requires selector")
 		}
+		if a.WaitMs < 0 || a.WaitMs > 30_000 {
+			return errors.New("wait_ms must be 0–30000")
+		}
 	default:
 		return fmt.Errorf("unsupported action type %q", a.Type)
+	}
+	if len(a.Selector) > maxSelectorLen {
+		return fmt.Errorf("selector too long (max %d)", maxSelectorLen)
+	}
+	if len(a.Text) > maxActionTextLen {
+		return fmt.Errorf("text too long (max %d)", maxActionTextLen)
 	}
 	return nil
 }

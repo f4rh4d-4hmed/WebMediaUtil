@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -23,6 +22,8 @@ type BrowserDaemon struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	running      bool
+	onStart      func() // called after each successful browser launch
+	onExit       func() // called after each browser exit (crash, recycle or stop)
 }
 
 func NewBrowserDaemon(browserPath, browserName, extensionDir string, headless bool) *BrowserDaemon {
@@ -68,22 +69,32 @@ func (bd *BrowserDaemon) monitorLoop() {
 		bd.profileDir = profileDir
 		args := buildBrowserArgs(bd.extensionDir, profileDir, bd.headless)
 		cmd := exec.Command(bd.browserPath, args...)
-		bd.process = cmd
+		configureProcess(cmd)
+		log.Printf("BrowserDaemon: Launching %s (%s)...", bd.browserName, bd.browserPath)
+		// Start under the lock and publish bd.process only once cmd.Process is set,
+		// so Stop()/Pid()/Restart() never read a half-initialised Cmd.
+		startErr := cmd.Start()
+		if startErr == nil {
+			bd.process = cmd
+		} else {
+			bd.profileDir = ""
+		}
 		bd.mu.Unlock()
 
-		log.Printf("BrowserDaemon: Launching %s (%s)...", bd.browserName, bd.browserPath)
-		if err := cmd.Start(); err != nil {
-			log.Printf("BrowserDaemon: Failed to start browser process: %v", err)
+		if startErr != nil {
+			log.Printf("BrowserDaemon: Failed to start browser process: %v", startErr)
 			_ = os.RemoveAll(profileDir)
-			bd.mu.Lock()
-			bd.profileDir = ""
-			bd.process = nil
-			bd.mu.Unlock()
 			time.Sleep(2 * time.Second)
 			continue
 		}
 
+		if bd.onStart != nil {
+			bd.onStart()
+		}
+
 		err = cmd.Wait()
+		// Make sure no renderer/GPU/utility helper outlives the main process.
+		killProcessTree(cmd.Process.Pid)
 
 		bd.mu.Lock()
 		log.Printf("BrowserDaemon: Browser process exited (pid=%d, err=%v)", cmd.Process.Pid, err)
@@ -94,6 +105,10 @@ func (bd *BrowserDaemon) monitorLoop() {
 		bd.process = nil
 		running := bd.running
 		bd.mu.Unlock()
+
+		if bd.onExit != nil {
+			bd.onExit()
+		}
 
 		if !running {
 			return
@@ -126,23 +141,35 @@ func (bd *BrowserDaemon) Stop() {
 
 	if cmd != nil && cmd.Process != nil {
 		log.Printf("BrowserDaemon: Terminating browser process (pid=%d)...", cmd.Process.Pid)
-		if runtime.GOOS == "windows" {
-			_ = exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F").Run()
-		} else {
-			_ = cmd.Process.Kill()
-		}
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			log.Println("BrowserDaemon: Timeout waiting for browser shutdown.")
-		}
+		killProcessTree(cmd.Process.Pid)
+		// monitorLoop owns cmd.Wait(); give it a moment to reap the process.
+		time.Sleep(200 * time.Millisecond)
 	}
 
 	if profileDir != "" {
 		_ = os.RemoveAll(profileDir)
 	}
+}
+
+// Pid returns the browser's main process id, or 0 if it is not running.
+func (bd *BrowserDaemon) Pid() int {
+	bd.mu.RLock()
+	defer bd.mu.RUnlock()
+	if bd.process != nil && bd.process.Process != nil {
+		return bd.process.Process.Pid
+	}
+	return 0
+}
+
+// Restart kills the browser process tree. monitorLoop notices the exit, cleans
+// up the profile and launches a fresh browser one second later.
+func (bd *BrowserDaemon) Restart(reason string) {
+	pid := bd.Pid()
+	if pid == 0 {
+		return
+	}
+	log.Printf("BrowserDaemon: Restarting browser (pid=%d): %s", pid, reason)
+	killProcessTree(pid)
 }
 
 func (bd *BrowserDaemon) Status() map[string]interface{} {

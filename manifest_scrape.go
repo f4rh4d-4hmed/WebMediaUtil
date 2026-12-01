@@ -1,13 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
 	"log"
 	"net/url"
 	"regexp"
-	"strings"
+	"time"
 )
 
 const defaultImageExtPattern = `(?i)https?://[^\s"'<>]+\.(?:jpe?g|png|webp|avif|gif)(?:\?[^\s"'<>]*)?`
@@ -42,7 +43,7 @@ func scanJSONForImages(v interface{}, re *regexp.Regexp) []string {
 
 func scanXMLForImages(body []byte, re *regexp.Regexp) []string {
 	var out []string
-	dec := xml.NewDecoder(strings.NewReader(string(body)))
+	dec := xml.NewDecoder(bytes.NewReader(body))
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -164,6 +165,9 @@ func scoreAndExtract(
 		imageReFallback := regexp.MustCompile(defaultImageExtPattern)
 		seen := make(map[string]struct{})
 		for _, u := range allURLs {
+			if len(images) >= maxImagesPerResult {
+				break
+			}
 			if imageReFallback.MatchString(u) {
 				if _, ok := seen[u]; !ok {
 					seen[u] = struct{}{}
@@ -178,6 +182,9 @@ func scoreAndExtract(
 	addImages := func(imgs []string, manifestURL string) {
 		manifestURLs = append(manifestURLs, manifestURL)
 		for _, img := range imgs {
+			if len(images) >= maxImagesPerResult {
+				break
+			}
 			if _, ok := seen[img]; !ok {
 				seen[img] = struct{}{}
 				images = append(images, img)
@@ -215,7 +222,7 @@ func extractImageHeaders(pageURL string) map[string]string {
 	return headers
 }
 
-func scrapeManifest(ctx context.Context, req ManifestScrapeRequest, captureHub *extensionCaptureHub, jobHub *extensionJobHub) (ManifestScrapeResponse, error) {
+func scrapeManifest(ctx context.Context, req ManifestScrapeRequest, captureHub *extensionCaptureHub, jobHub *extensionJobHub, ceiling time.Duration) (ManifestScrapeResponse, error) {
 	minMatch := req.MinMatchCount
 	if minMatch <= 0 {
 		minMatch = defaultMinMatchCount
@@ -248,7 +255,10 @@ func scrapeManifest(ctx context.Context, req ManifestScrapeRequest, captureHub *
 
 	log.Printf("[ManifestScraper] Starting scrape: %s", req.URL)
 
-	_, allURLs, ajaxCaptures, scrapeErr := scrapeManifestExtension(ctx, taskReq, captureHub, jobHub)
+	_, allURLs, ajaxCaptures, scrapeErr := scrapeManifestExtension(ctx, taskReq, captureHub, jobHub, ceiling)
+	if isCapacityErr(scrapeErr) {
+		return ManifestScrapeResponse{Images: []string{}, ManifestURLs: []string{}, Error: scrapeErr.Error()}, scrapeErr
+	}
 	if scrapeErr != nil {
 		log.Printf("[ManifestScraper] Scrape error: %v", scrapeErr)
 	}

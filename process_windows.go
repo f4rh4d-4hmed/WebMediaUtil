@@ -2,7 +2,11 @@
 
 package main
 
-import "syscall"
+import (
+	"os/exec"
+	"strconv"
+	"syscall"
+)
 
 func isParentDead(ppid int) bool {
 	handle, err := syscall.OpenProcess(0x0400, false, uint32(ppid))
@@ -15,4 +19,14 @@ func isParentDead(ppid int) bool {
 		return true
 	}
 	return exitCode != 259
+}
+
+func configureProcess(cmd *exec.Cmd) {}
+
+// killProcessTree kills pid and every descendant.
+func killProcessTree(pid int) {
+	if pid <= 4 {
+		return
+	}
+	_ = exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run()
 }

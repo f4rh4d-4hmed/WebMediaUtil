@@ -17,6 +17,9 @@ type Config struct {
 	Browser         string
 	Timeout         time.Duration
 	DisableWatchdog bool
+
+	MaxBrowserMemBytes uint64 // soft memory limit for the whole browser process tree; 0 = disabled
+	RecycleAfterJobs   uint64 // restart the browser after this many jobs; 0 = disabled
 }
 
 type TaskRequest struct {

@@ -42,6 +42,11 @@ Usage of webmediautil:
         Run browser headless (always true for this repo, defaults to true)
   -max-tabs int
         Max concurrent browser tabs (default 5)
+  -max-browser-mem int
+        Restart the browser when its whole process tree exceeds this many MB
+        (0 = auto: 1024 + 384 per tab, -1 = off)
+  -recycle-after int
+        Restart the browser after this many jobs (default 300, 0 = never)
   -port string
         HTTP listen address (default ":8080")
   -timeout duration
@@ -54,7 +59,25 @@ On startup, if `-browser` is omitted, the daemon automatically searches for Edge
 
 ---
 
+## Resource Guards
+
+These exist so that no client behaviour (timeouts, retries, hostile pages) can make memory grow without bound.
+
+- **Hard tab cap.** `-max-tabs` is enforced in the daemon *and* inside the browser extension. A tab slot is only released once the extension confirms the tab is closed, never merely because the HTTP request timed out or the client disconnected. Excess requests get `503` + `Retry-After`.
+- **Abort on give-up.** If a client disconnects or the request times out, the daemon tells the extension to close that job's tab immediately.
+- **Stray-tab sweeper.** The extension closes any tab that is not owned by a live job (popups, tabs orphaned by a service-worker restart).
+- **Input limits.** Request bodies (1 MB), URL length, number/size of headers, local storage and actions, and total wait time (`wait_ms` + wait actions <= 60s) are all validated. `/scrape/hls` now enforces `wait_ms <= 15000` like the other endpoints.
+- **Capture limits.** Per job: 5000 URLs, 500 media URLs, 64 AJAX bodies / 32 MB, 8 MB page HTML. Response bodies are read incrementally and cut at 2 MB instead of being fully buffered.
+- **Browser recycling.** The guardian samples the browser's total memory every 5s. Above the limit it stops accepting jobs, lets running ones finish (up to 20s), and restarts the browser; above 1.5x the limit it restarts immediately. It also restarts the browser every `-recycle-after` jobs.
+- **Extension endpoints are token-protected** and send no CORS headers, so web pages cannot poll, forge or flood them.
+
+`GET /config` reports `active_jobs`, `extension_tabs` (the browser's real tab count), `browser_memory_mb`, `jobs_since_restart` and `draining`, which makes a leak visible before it hurts.
+
+---
+
 ## API Documentation
+
+All scrape endpoints return `503` with a `Retry-After` header when every tab slot is busy (or the browser is being recycled), and `413` for oversized bodies.
 
 ### 1. Scrape HLS Stream (`POST /scrape/hls`)
 Recommended for extracting and validating playable HLS streams. It automatically uses an Android Chrome User-Agent, triggers theTurnstile solver, clicks standard play buttons, intercepts the media requests, and validates manifest playability.

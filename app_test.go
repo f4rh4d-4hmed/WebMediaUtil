@@ -33,13 +33,17 @@ func TestEndpoints(t *testing.T) {
 	defer mockServer.Close()
 
 	browserPath, browserName := findBrowser()
+	if p := os.Getenv("WMU_TEST_BROWSER"); p != "" {
+		browserPath, browserName = p, "env"
+	}
 	if browserPath == "" {
 		t.Skip("Skipping test: no Chromium browser found on system")
 	}
 	t.Logf("Using browser: %s (%s)", browserName, browserPath)
 
 	apiPort := ":9898"
-	captureDir, err := ensureCaptureExtension(apiPort)
+	token, _ := newExtensionToken()
+	captureDir, err := ensureCaptureExtension(apiPort, extensionOptions{Token: token, MaxJobs: 2, MaxJob: 30 * time.Second})
 	if err != nil {
 		t.Fatalf("Failed to prepare extension: %v", err)
 	}
@@ -50,17 +54,16 @@ func TestEndpoints(t *testing.T) {
 	defer bd.Stop()
 
 	captureHub := newExtensionCaptureHub()
-	jobHub := newExtensionJobHub()
-	sem := NewSemaphore(2)
+	jobHub := newExtensionJobHub(2, 30*time.Second)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /execute", handleExecute(bd, sem, Config{Timeout: 30 * time.Second}, captureHub, jobHub))
+	mux.HandleFunc("POST /execute", handleExecute(bd, Config{Timeout: 30 * time.Second}, captureHub, jobHub))
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.HandleFunc("GET /version", handleVersion)
-	mux.HandleFunc("GET /config", handleConfigGet(Config{Port: apiPort, Headless: true, MaxTabs: 2, Timeout: 30 * time.Second}, bd))
-	mux.HandleFunc("GET /extension-command", handleExtensionCommand(jobHub))
-	mux.HandleFunc("POST /extension-capture", handleExtensionCapture(captureHub))
-	mux.HandleFunc("POST /extension-result", handleExtensionResult(jobHub))
+	mux.HandleFunc("GET /config", handleConfigGet(Config{Port: apiPort, Headless: true, MaxTabs: 2, Timeout: 30 * time.Second}, bd, jobHub))
+	mux.HandleFunc("GET /extension-command", requireToken(token, handleExtensionCommand(jobHub)))
+	mux.HandleFunc("POST /extension-capture", requireToken(token, handleExtensionCapture(captureHub)))
+	mux.HandleFunc("POST /extension-result", requireToken(token, handleExtensionResult(jobHub)))
 
 	apiServer := httptest.NewUnstartedServer(mux)
 	l, err := net.Listen("tcp", "127.0.0.1"+apiPort)
